@@ -11,6 +11,7 @@ import {
   installModule,
   uninstallModule,
   activateModule,
+  refreshActivations,
   deactivateModule,
   listActiveModules,
   divergentCopies,
@@ -218,9 +219,17 @@ export default function moduleManager(pi: ExtensionAPI) {
           const installDir = scope === 'project' ? projectDir : undefined;
           const result = installModule(sourceDir, name, manifest, installDir);
 
+          // An update changes the code under a path Node has already cached. Re-point any
+          // activation link at a fresh content-addressed snapshot so a reload sees it.
+          const refreshed = result.success ? refreshActivations(name, projectDir) : [];
+
           return {
-            content: [{ type: 'text', text: formatMessage(result) }],
-            details: { result },
+            content: [{
+              type: 'text',
+              text: formatMessage(result) +
+                (refreshed.length ? `\n🔄 Re-pointed activation: ${refreshed.join(', ')}` : ''),
+            }],
+            details: { result, refreshed },
           };
         }
 
@@ -436,9 +445,17 @@ export default function moduleManager(pi: ExtensionAPI) {
             : (installedInProject ? projectDir : undefined);
           const result = installModule(sourceDir, name, manifest, installDir);
 
+          // An update changes the code under a path Node has already cached. Re-point any
+          // activation link at a fresh content-addressed snapshot so a reload sees it.
+          const refreshed = result.success ? refreshActivations(name, projectDir) : [];
+
           return {
-            content: [{ type: 'text', text: formatMessage(result) }],
-            details: { result },
+            content: [{
+              type: 'text',
+              text: formatMessage(result) +
+                (refreshed.length ? `\n🔄 Re-pointed activation: ${refreshed.join(', ')}` : ''),
+            }],
+            details: { result, refreshed },
           };
         }
 
@@ -454,13 +471,15 @@ export default function moduleManager(pi: ExtensionAPI) {
           }
 
           const rebuildResult = runNpmRebuild(rebuildModule.path);
+          const refreshed = rebuildResult.success ? refreshActivations(name, projectDir) : [];
           const rebuildMessage = rebuildResult.success
-            ? `✅ Module "${name}" rebuilt successfully`
+            ? `✅ Module "${name}" rebuilt successfully` +
+              (refreshed.length ? `\n🔄 Re-pointed activation: ${refreshed.join(', ')}` : '')
             : `❌ Rebuild failed: ${rebuildResult.error}`;
 
           return {
             content: [{ type: 'text', text: rebuildMessage }],
-            details: { success: rebuildResult.success, error: rebuildResult.error },
+            details: { success: rebuildResult.success, error: rebuildResult.error, refreshed },
           };
         }
 

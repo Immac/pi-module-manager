@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
 import { execSync } from 'node:child_process';
@@ -463,6 +464,148 @@ export function uninstallModule(name: string, projectDir?: string): InstallResul
  * (b) when divergent out-of-vault copies exist, so they can't silently
  * shadow the vault copy that updates actually touch.
  */
+/** Root for versioned activation snapshots.
+ *
+ * Why: pi loads an extension with a bare `import(canonicalizePath(path))`, and Node caches ES
+ * modules by URL. Re-importing the same path during `/reload` therefore returns the *old* module
+ * graph — a patched `dist/` keeps executing old code, silently. Activating through a snapshot whose
+ * path changes whenever the module's content changes makes the imported URL change, so a reload
+ * genuinely reloads.
+ */
+export function snapshotsRootDir(): string {
+  return path.join(getVaultDir(), '.snapshots');
+}
+
+const SNAPSHOT_SKIP = new Set(['node_modules', '.git', '.snapshots', '.git-cache']);
+
+/** Content hash of a module directory — the snapshot identity. */
+export function moduleContentHash(moduleDir: string): string {
+  const hash = createHash('sha256');
+  const walk = (dir: string, rel: string): void => {
+    const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (SNAPSHOT_SKIP.has(entry.name)) continue;
+      const abs = path.join(dir, entry.name);
+      const relPath = rel ? path.join(rel, entry.name) : entry.name;
+      if (entry.isSymbolicLink()) {
+        hash.update(`link:${relPath}:${fs.readlinkSync(abs)}\n`);
+      } else if (entry.isDirectory()) {
+        hash.update(`dir:${relPath}\n`);
+        walk(abs, relPath);
+      } else if (entry.isFile()) {
+        hash.update(`file:${relPath}\n`);
+        hash.update(fs.readFileSync(abs));
+      }
+    }
+  };
+  walk(moduleDir, '');
+  return hash.digest('hex').slice(0, 12);
+}
+
+/**
+ * Materialise a stable, content-addressed copy of the vault module and return its path.
+ * Idempotent: same content → same path. Sibling modules are linked (not copied) inside the
+ * snapshot root, so relative imports like `../../knowledge-base/dist/x.js` still resolve.
+ */
+export function ensureSnapshot(moduleName: string): string {
+  const vaultDir = getVaultDir();
+  const src = path.join(vaultDir, moduleName);
+  if (!fs.existsSync(src)) throw new Error(`module not found in vault: ${moduleName}`);
+
+  const hash = moduleContentHash(src);
+  const root = path.join(snapshotsRootDir(), `${moduleName}@${hash}`);
+  const dst = path.join(root, moduleName);
+  if (fs.existsSync(dst)) return dst;
+
+  fs.mkdirSync(root, { recursive: true });
+  fs.cpSync(src, dst, {
+    recursive: true,
+    dereference: false,
+    filter: (from) => !SNAPSHOT_SKIP.has(path.basename(from)),
+  });
+  // node_modules is the one thing worth sharing with the live vault copy
+  const nm = path.join(src, 'node_modules');
+  if (fs.existsSync(nm)) {
+    const link = path.join(dst, 'node_modules');
+    if (!fs.existsSync(link)) fs.symlinkSync(nm, link);
+  }
+  // sibling modules: a snapshot root is a flat space, so `../../<sibling>` resolves
+  for (const entry of fs.readdirSync(vaultDir, { withFileTypes: true })) {
+    if (!entry.isDirectory() || SNAPSHOT_SKIP.has(entry.name) || entry.name === moduleName) continue;
+    const link = path.join(root, entry.name);
+    if (!fs.existsSync(link)) fs.symlinkSync(path.join(vaultDir, entry.name), link);
+  }
+
+  // No pruning here: only a caller that knows every activation link (activate/refresh) can
+  // decide what is safe to delete.
+  return dst;
+}
+
+/** Snapshot paths that activation links currently resolve to (agent dirs + optional project). */
+export function linkedSnapshotPaths(moduleName: string, projectDir?: string): Set<string> {
+  const dirs = [path.join(getAgentDir(), 'extensions'), path.join(getAgentDir(), 'skills')];
+  if (projectDir) dirs.push(path.join(projectDir, '.pi', 'extensions'), path.join(projectDir, '.pi', 'skills'));
+  const keep = new Set<string>();
+  for (const dir of dirs) {
+    try {
+      keep.add(fs.realpathSync(path.join(dir, moduleName)));
+    } catch { /* not active */ }
+  }
+  return keep;
+}
+
+/** Keep snapshots that an activation link still points at, plus the newest one. */
+export function pruneSnapshots(moduleName: string, projectDir?: string): string[] {
+  return pruneSnapshotsKeep(moduleName, linkedSnapshotPaths(moduleName, projectDir));
+}
+
+function pruneSnapshotsKeep(moduleName: string, keep: Set<string>): string[] {
+  const root = snapshotsRootDir();
+  if (!fs.existsSync(root)) return [];
+  const snapshots = fs.readdirSync(root)
+    .filter((d) => d.startsWith(`${moduleName}@`))
+    .sort()
+    .reverse();
+  const removed: string[] = [];
+  snapshots.forEach((dir, index) => {
+    const full = path.join(root, dir);
+    const pinned = [...keep].some((k) => k.startsWith(full + path.sep));
+    if (pinned || index === 0) return;
+    fs.rmSync(full, { recursive: true, force: true });
+    removed.push(dir);
+  });
+  return removed;
+}
+
+/**
+ * Point any existing activation link for `moduleName` at the current snapshot.
+ * Called after update/rebuild so a reload (or the next session) picks up the new code.
+ */
+export function refreshActivations(moduleName: string, projectDir?: string): string[] {
+  const target = ensureSnapshot(moduleName);
+  const results: string[] = [];
+  const linkDirs = [
+    path.join(getAgentDir(), 'extensions'),
+    path.join(getAgentDir(), 'skills'),
+  ];
+  if (projectDir) {
+    linkDirs.push(path.join(projectDir, '.pi', 'extensions'), path.join(projectDir, '.pi', 'skills'));
+  }
+  for (const dir of linkDirs) {
+    const link = path.join(dir, moduleName);
+    let current: string | null = null;
+    try {
+      current = fs.readlinkSync(link);
+    } catch { continue; }
+    if (path.resolve(dir, current) === path.resolve(target)) continue;
+    fs.unlinkSync(link);
+    fs.symlinkSync(target, link);
+    results.push(path.relative(process.cwd(), link) || link);
+  }
+  pruneSnapshotsKeep(moduleName, linkedSnapshotPaths(moduleName, projectDir));
+  return results;
+}
+
 export function activateModule(
   moduleName: string,
   projectDir: string,
@@ -501,9 +644,14 @@ export function activateModule(
     const extDir = path.join(projectDir, '.pi', 'extensions');
     fs.mkdirSync(extDir, { recursive: true });
     const linkPath = path.join(extDir, moduleName);
+    const snapshot = ensureSnapshot(moduleName);
     if (!fs.existsSync(linkPath)) {
-      fs.symlinkSync(modulePath, linkPath);
+      fs.symlinkSync(snapshot, linkPath);
       results.push(`extensions/${moduleName}`);
+    } else if (isLink(linkPath) && path.resolve(fs.readlinkSync(linkPath)) !== path.resolve(snapshot)) {
+      fs.unlinkSync(linkPath);
+      fs.symlinkSync(snapshot, linkPath);
+      results.push(`extensions/${moduleName} (re-pointed to ${path.basename(path.dirname(snapshot))})`);
     }
   }
 
@@ -511,11 +659,18 @@ export function activateModule(
     const skillDir = path.join(projectDir, '.pi', 'skills');
     fs.mkdirSync(skillDir, { recursive: true });
     const linkPath = path.join(skillDir, moduleName);
+    const snapshot = ensureSnapshot(moduleName);
     if (!fs.existsSync(linkPath)) {
-      fs.symlinkSync(modulePath, linkPath);
+      fs.symlinkSync(snapshot, linkPath);
       results.push(`skills/${moduleName}`);
+    } else if (isLink(linkPath) && path.resolve(fs.readlinkSync(linkPath)) !== path.resolve(snapshot)) {
+      fs.unlinkSync(linkPath);
+      fs.symlinkSync(snapshot, linkPath);
+      results.push(`skills/${moduleName} (re-pointed to ${path.basename(path.dirname(snapshot))})`);
     }
   }
+
+  pruneSnapshots(moduleName, projectDir);
 
   // Auto-trust the project
   const trustResult = addTrust(projectDir);

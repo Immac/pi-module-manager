@@ -22,6 +22,9 @@ import {
   deactivateModule,
   listActiveModules,
   runNpmInstall,
+  ensureSnapshot,
+  refreshActivations,
+  pruneSnapshots,
 } from './vault.js';
 import type { ModuleManifest } from './types.js';
 
@@ -586,5 +589,103 @@ describe('divergentCopies', () => {
       else process.env.PI_CODING_AGENT_DIR = prev;
       cleanupDir(agentDir);
     }
+  });
+});
+
+// ── Versioned activation snapshots (why /reload works after an update) ───────
+
+describe('activation snapshots', () => {
+  let prevAgent: string | undefined;
+  let prevVault: string | undefined;
+  let agentDir: string;
+  let vaultDir: string;
+
+  beforeEach(() => {
+    prevAgent = process.env.PI_CODING_AGENT_DIR;
+    prevVault = process.env.PI_MODULES_VAULT;
+    agentDir = tmpDir();
+    vaultDir = tmpDir();
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    process.env.PI_MODULES_VAULT = vaultDir;
+  });
+
+  afterEach(() => {
+    if (prevAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevAgent;
+    if (prevVault === undefined) delete process.env.PI_MODULES_VAULT;
+    else process.env.PI_MODULES_VAULT = prevVault;
+    cleanupDir(agentDir);
+    cleanupDir(vaultDir);
+  });
+
+  function makeVaultModule(name: string, body: string): string {
+    const dir = path.join(vaultDir, name);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'index.ts'), body);
+    writeManifest(dir, {
+      name, version: '0.0.1', source: 'test', installedAt: new Date().toISOString(),
+    });
+    return dir;
+  }
+
+  it('creates a content-addressed snapshot that is stable and changes with content', () => {
+    makeVaultModule('demo-mod', 'export const V = 1;\n');
+    const first = ensureSnapshot('demo-mod');
+    expect(fs.existsSync(path.join(first, 'index.ts'))).toBe(true);
+    expect(fs.readFileSync(path.join(first, 'index.ts'), 'utf8')).toContain('V = 1');
+
+    // same content → same path (idempotent, no snapshot churn)
+    expect(ensureSnapshot('demo-mod')).toBe(first);
+
+    // changed content → different path, which is what defeats Node's module cache
+    fs.writeFileSync(path.join(vaultDir, 'demo-mod', 'index.ts'), 'export const V = 2;\n');
+    const second = ensureSnapshot('demo-mod');
+    expect(second).not.toBe(first);
+    expect(fs.readFileSync(path.join(second, 'index.ts'), 'utf8')).toContain('V = 2');
+  });
+
+  it('links sibling modules inside the snapshot root so ../../<sibling> still resolves', () => {
+    makeVaultModule('demo-mod', 'export const V = 1;\n');
+    makeVaultModule('sibling-mod', 'export const S = 1;\n');
+    const snap = ensureSnapshot('demo-mod');
+    const sibling = path.join(path.dirname(snap), 'sibling-mod');
+    expect(fs.existsSync(sibling)).toBe(true);
+    expect(fs.realpathSync(sibling)).toBe(fs.realpathSync(path.join(vaultDir, 'sibling-mod')));
+  });
+
+  it('activates through the snapshot and re-points after the module changes', () => {
+    makeVaultModule('demo-mod', 'export const V = 1;\n');
+    const project = tmpDir();
+    const res = activateModule('demo-mod', project);
+    expect(res.success).toBe(true);
+
+    const link = path.join(project, '.pi', 'extensions', 'demo-mod');
+    expect(fs.lstatSync(link).isSymbolicLink()).toBe(true);
+    const before = fs.realpathSync(link);
+    expect(before).toContain('.snapshots');
+
+    fs.writeFileSync(path.join(vaultDir, 'demo-mod', 'index.ts'), 'export const V = 2;\n');
+    const refreshed = refreshActivations('demo-mod', project);
+    expect(refreshed.length).toBe(1);
+
+    const after = fs.realpathSync(path.join(project, '.pi', 'extensions', 'demo-mod'));
+    expect(after).not.toBe(before);
+    expect(fs.readFileSync(path.join(after, 'index.ts'), 'utf8')).toContain('V = 2');
+  });
+
+  it('prunes unreferenced snapshots but keeps the active one', () => {
+    makeVaultModule('demo-mod', 'export const V = 1;\n');
+    const project = tmpDir();
+    activateModule('demo-mod', project);
+    const active = fs.realpathSync(path.join(project, '.pi', 'extensions', 'demo-mod'));
+
+    for (const body of ['export const V = 2;\n', 'export const V = 3;\n']) {
+      fs.writeFileSync(path.join(vaultDir, 'demo-mod', 'index.ts'), body);
+      ensureSnapshot('demo-mod');
+    }
+    pruneSnapshots('demo-mod', project);
+    const snaps = fs.readdirSync(path.join(vaultDir, '.snapshots')).filter((d) => d.startsWith('demo-mod@'));
+    expect(snaps.length).toBeLessThanOrEqual(2);
+    expect(fs.existsSync(active)).toBe(true);
   });
 });
